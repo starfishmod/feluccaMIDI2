@@ -232,6 +232,14 @@ run "keys and buttons: fast press, long release, bouncy contacts (one note each)
 $CC -o "$OUT/midi_uart_test" tests/midi_uart_test.c
 run "TRS MIDI parser" "$OUT/midi_uart_test"
 
+$CC -o "$OUT/usb_ump_queue_test" tests/usb_ump_queue_test.c
+run "USB MIDI UMP input queue" "$OUT/usb_ump_queue_test"
+
+$CC -o "$OUT/usb_midi2_test" tests/usb_midi2_test.c
+run "USB MIDI 2.0 experimental transport" "$OUT/usb_midi2_test"
+$CC -DFELUCCA_OTA=1 -DFELUCCA_MIRROR=1 -o "$OUT/usb_midi2_ota_test" tests/usb_midi2_test.c
+run "USB MIDI 2.0 experimental OTA and mirror" "$OUT/usb_midi2_ota_test"
+
 $CC -O2 -o "$OUT/timer5_midi_test" tests/timer5_midi_test.c
 run "TRS timestamping during audio with saturated CC input" "$OUT/timer5_midi_test"
 $CC -O2 -DFELUCCA_UART=0 -o "$OUT/timer5_midi_nouart_test" tests/timer5_midi_test.c

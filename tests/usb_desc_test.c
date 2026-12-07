@@ -25,6 +25,7 @@
 #define RING_PUBLISH() __asm__ volatile("" ::: "memory")
 #define HALF_FRAMES 128
 #define FELUCCA_OTA 1                                    /* (the M-UPGRADE / editor SysEx frames: the update path) */
+#define FELUCCA_USB_MIDI2 0                              /* compare the legacy descriptors byte for byte */
 #define FELUCCA_CDC T_CDC
 #define FELUCCA_UAC T_UAC
 #define FELUCCA_USB_LAYOUT T_LAYOUT

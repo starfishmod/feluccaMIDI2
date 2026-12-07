@@ -7,6 +7,8 @@
  * share it (last controller wins). Drum hits ignore bend and sustain. CC1 keeps the existing matrix routing. */
 typedef struct {
     int16_t bend;                           /* signed 14-bit value, zero = centre */
+    uint32_t bend2;
+    uint8_t bend2_active;
     uint8_t wheel, pedal, targets;
     uint8_t owned[NTRK];                    /* held/pedal notes per track, at most 128 per channel */
     uint8_t ready, semis, cents;
@@ -40,7 +42,16 @@ static void midi_expression(track_t *t, const midi_channel_t *c)
     int32_t range = ((int32_t)c->semis * 100 + c->cents) * 256 / 100;
     if (drum_track(t))
         return;
-    midi_bend_target[trk_index(t)] = (int32_t)c->bend * range / (c->bend < 0 ? 8192 : 8191);
+    if (c->bend2_active) {
+        int64_t bend = (int64_t)c->bend2 - 0x80000000LL;
+        uint64_t product = (uint64_t)(bend < 0 ? -bend : bend) * (uint32_t)range;
+        uint32_t q = (uint32_t)(product >> 31);
+        /* Divide by 2^31 - 1 on the positive side; the quotient needs at most one correction. */
+        if (bend >= 0 && (product & 0x7FFFFFFFu) + q >= 0x7FFFFFFFu)
+            q++;
+        midi_bend_target[trk_index(t)] = bend < 0 ? -(int32_t)q : (int32_t)q;
+    } else
+        midi_bend_target[trk_index(t)] = (int32_t)c->bend * range / (c->bend < 0 ? 8192 : 8191);
 }
 
 static void midi_expression_channel(uint32_t ch)
@@ -230,11 +241,23 @@ static const uint8_t MIDI_CC_ENG[NENGINES] = {
 #endif
 };
 /* a CC sets parameter id of track t as a knob would: 0..127 over its range */
-static void midi_cc_set(track_t *t, uint32_t id, uint32_t value)
+static void midi_cc_set(track_t *t, uint32_t id, uint32_t value, uint32_t max)
 {
     const param_desc_t *d = param_desc_of(eng_idx(t->eng_req), id);
-    int32_t v = d->min + ((int32_t)value * (d->max - d->min) + 63) / 127;
-    if (d->max <= d->min || t->p[id] == v)
+    int32_t v;
+    if (d->max <= d->min)
+        return;
+    if (max == 127u)
+        v = d->min + ((int32_t)value * (d->max - d->min) + 63) / 127;
+    else {
+        uint64_t product = (uint64_t)value * (uint32_t)(d->max - d->min) + 0x7FFFFFFFu;
+        uint32_t q = (uint32_t)(product >> 32);
+        /* The only other max is UINT32_MAX: divide by 2^32 - 1 without a runtime helper. */
+        if ((uint64_t)(uint32_t)product + q >= 0xFFFFFFFFu)
+            q++;
+        v = d->min + (int32_t)q;
+    }
+    if (t->p[id] == v)
         return;
     t->p[id] = (int16_t)v;
     (void)motion_capture(t, id, (int16_t)v);
@@ -265,7 +288,7 @@ static int ml_free_cc(uint32_t cc)          /* (CC1 6 38 64 98..101 120..127: mi
            (cc < 96u || cc > 101u);
 }
 /* 1: cc is learned (set here) or taken by MIDI LEARN waiting for one */
-static int __attribute__((noinline)) midi_learned(uint32_t cc, uint32_t value)
+static int __attribute__((noinline)) midi_learned(uint32_t cc, uint32_t value, uint32_t max)
 {
     uint32_t i, e, id, hit = 0;
     if (!ml_tab || !ml_free_cc(cc))
@@ -279,17 +302,17 @@ static int __attribute__((noinline)) midi_learned(uint32_t cc, uint32_t value)
         e = ml_tab[2u * i] | (uint32_t)ml_tab[2u * i + 1u] << 8;
         if ((e >> 9) && (e & 127u) == cc) {
             if ((id = ml_id(e >> 9)) < P_COUNT)
-                midi_cc_set(&trk[(e >> 7) & 3u], id, value);
+                midi_cc_set(&trk[(e >> 7) & 3u], id, value, max);
             hit = 1;
         }
     }
     return hit;
 }
 
-static void __attribute__((noinline)) midi_cc_map(track_t *t, uint32_t cc, uint32_t value)
+static void __attribute__((noinline)) midi_cc_map(track_t *t, uint32_t cc, uint32_t value, uint32_t max)
 {
     uint32_t i, id = 0xFFFFu, e;
-    if (midi_learned(cc, value))                /* (a learned CC is the user's: not the map's) */
+    if (midi_learned(cc, value, max))                /* (a learned CC is the user's: not the map's) */
         return;
     for (i = 0; i < NELEM(MIDI_CC_MAP); i++)
         if (MIDI_CC_MAP[i][0] == cc)
@@ -302,7 +325,7 @@ static void __attribute__((noinline)) midi_cc_map(track_t *t, uint32_t cc, uint3
             return;
         id = P_E0 + e - 1u;
     }
-    midi_cc_set(t, id, value);
+    midi_cc_set(t, id, value, max);
 }
 
 static void midi_control(uint32_t ch, uint32_t cc, uint32_t value)
@@ -333,6 +356,7 @@ static void midi_control(uint32_t ch, uint32_t cc, uint32_t value)
         break;
     case 121:                                      /* Reset All Controllers, keep bend sensitivity */
         c->bend = 0;
+        c->bend2_active = 0;
         c->wheel = 0;
         c->rpn_msb = c->rpn_lsb = 127;
         midi_expression_channel(ch);
@@ -359,7 +383,7 @@ static void midi_control(uint32_t ch, uint32_t cc, uint32_t value)
         }
         break;
     default:
-        midi_cc_map(midi_track(ch), cc, value);
+        midi_cc_map(midi_track(ch), cc, value, 127u);
         break;
     }
 }
@@ -382,6 +406,7 @@ static void __attribute__((noinline)) midi_route_block(void)
                 midi_release(ch, note);
         c->pedal = c->wheel = 0;
         c->bend = 0;
+        c->bend2_active = 0;
         c->rpn_msb = c->rpn_lsb = 127;
     }
 }
@@ -403,6 +428,7 @@ static void __attribute__((noinline)) midi_event(uint32_t st, uint32_t ch, uint3
         midi_note_event(ch, d1, st == 0x90u ? d2 : 0);
     else if (st == 0xE0u) {
         midi_channel(ch)->bend = (int16_t)((int32_t)(d1 | (d2 << 7)) - 8192);
+        midi_channel(ch)->bend2_active = 0;
         midi_expression_channel(ch);
     } else if (st == 0xB0u) {
         mod_midi(midi_track(ch), st, d1, d2);
@@ -411,4 +437,46 @@ static void __attribute__((noinline)) midi_event(uint32_t st, uint32_t ch, uint3
         mod_midi(midi_track(ch), st, d1, d2);
     else if (st == 0xC0u && mpc_io)                /* Program Change: the main loop loads it (ui.c midi_pc_poll) */
         mpc_io[trk_index(midi_track(ch))] = (uint8_t)(0x80u | d1);
+}
+
+/* MIDI 2.0 channel voice UMP in canonical host-order words. Group is ignored,
+ * matching the shared channel state of the existing inputs. */
+static void __attribute__((noinline, unused)) midi_event2(uint32_t word0, uint32_t word1)
+{
+    uint32_t st = (word0 >> 20) & 15u, ch = (word0 >> 16) & 15u;
+    uint32_t index = (word0 >> 8) & 255u, value = word1 >> 25;
+    midi_channel_t *c;
+    if ((word0 >> 28) != 4u || (song.g[G_ROUTE] != 1 && !midi_in_block(ch)))
+        return;
+    if (st == 8u || st == 9u) {
+        uint32_t vel = word1 >> 16;
+        if (index >= 128u)
+            return;
+        /* MIDI 2 note-on velocity zero is still a note-on. */
+        midi_note_event(ch, index, st == 8u ? 0u : (vel >> 9 ? vel >> 9 : 1u));
+    } else if (st == 14u) {
+        c = midi_channel(ch);
+        c->bend2 = word1;
+        c->bend2_active = 1;
+        midi_expression_channel(ch);
+    } else if (st == 11u && index < 128u) {
+        mod_midi(midi_track(ch), 0xB0u, index, value);
+        if (index == 1u || index == 6u || index == 38u || index == 64u ||
+            (index >= 98u && index <= 101u) || (index >= 120u && index <= 123u))
+            midi_control(ch, index, value);
+        else
+            midi_cc_map(midi_track(ch), index, word1, 0xFFFFFFFFu);
+    } else if (st == 13u)
+        mod_midi(midi_track(ch), 0xD0u, value, 0);
+    else if (st == 12u && mpc_io) {
+        uint32_t program = word1 >> 24;
+        if (program < 128u)
+            mpc_io[trk_index(midi_track(ch))] = (uint8_t)(0x80u | program);
+    } else if (st == 2u && !(word0 & 0xFFFFu)) {
+        c = midi_channel(ch);
+        c->semis = (uint8_t)(value > 24u ? 24u : value);
+        value = (word1 >> 18) & 127u;
+        c->cents = (uint8_t)(value > 99u ? 99u : value);
+        midi_expression_channel(ch);
+    }
 }

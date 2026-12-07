@@ -26,6 +26,62 @@ static int gate_note(const track_t *t, uint32_t note)
     for (uint32_t i = 0; i < NVOICE; i++) if (t->v[i].active && t->v[i].gate && t->v[i].note == note) return 1;
     return 0;
 }
+static int midi2_test(void)
+{
+    int bad = 0; midi_test_reset(); track_t *t = &trk[0];
+    midi_event2(0x40903C00u, 0); /* zero velocity is a MIDI 2 note-on */
+    bad += check("MIDI 2 zero velocity note-on remains a note-on", gate_note(t, 60) && t->m_vel == 1);
+    midi_event2(0x40B04000u, 0x80000000u);
+    midi_event2(0x40803C00u, 0xFFFF0000u);
+    bad += check("MIDI 2 note-off honours sustain", gate_note(t, 60) && (midi_notes[0][60] & MIDI_PEDAL_NOTE));
+    midi_event2(0x40B04000u, 0x7FFFFFFFu);
+    bad += check("MIDI 2 sustain threshold releases note", !gate_note(t, 60));
+    midi_event2(0x40908000u, 0xFFFF0000u);
+    midi_event2(0x20903D00u, 0xFFFF0000u);
+    midi_event2(0x40943D00u, 0xFFFF0000u);
+    bad += check("invalid type, note and routed-out channel are ignored", !midi_owners[0]);
+    midi_event2(0x40E00000u, 0xFFFFFFFFu);
+    bad += check("MIDI 2 bend maximum", midi_bend_target[0] == 512);
+    midi_event2(0x40E00000u, 0);
+    bad += check("MIDI 2 bend minimum", midi_bend_target[0] == -512);
+    midi_event2(0x40E00000u, 0x80000000u);
+    bad += check("MIDI 2 bend centre", midi_bend_target[0] == 0);
+    midi_event2(0x40200000u, 12u << 25 | 50u << 18);
+    midi_event2(0x40E00000u, 0xFFFFFFFFu);
+    bad += check("MIDI 2 registered pitch sensitivity", midi_bend_target[0] == 3200);
+    midi_event2(0x40E00000u, 0x800B0000u);
+    bad += check("MIDI 2 bend retains sub-14-bit input precision", midi_bend_target[0] == 1);
+    queued(0xE0, 0, 64, 1);
+    bad += check("MIDI 1 bend replaces MIDI 2 bend", !midi_bend_target[0] && !midi_ch[0].bend2_active);
+    midi_event2(0x40B00100u, 0xFFFFFFFFu);
+    midi_event2(0x40D00000u, 0x80000000u);
+    bad += check("MIDI 2 modulation and pressure use available 7-bit storage", t->mw == 127 && t->at == 64);
+    midi_event2(0x40B00A00u, 0x80000000u);
+    const param_desc_t *d = param_desc_of(eng_idx(t->eng_req), P_PAN);
+    bad += check("MIDI 2 mapped CC uses full precision", t->p[P_PAN] == d->min + (d->max - d->min + 1) / 2);
+    midi_event2(0x40C00000u, 5u << 24);
+    bad += check("MIDI 2 program uses second word", ui.mpc[0] == 0x85u);
+    midi_event2(0x40E00000u, 0xFFFFFFFFu);
+    midi_event2(0x40B07900u, 0);
+    bad += check("MIDI 2 reset clears high-resolution bend", !midi_bend_target[0] && !midi_ch[0].bend2_active);
+    {
+        uint32_t x = 1, ok = 1;
+        midi_channel_t *c = midi_channel(0);
+        c->bend2_active = 1; c->semis = 24; c->cents = 99;
+        int32_t range = (24 * 100 + 99) * 256 / 100;
+        for (uint32_t i = 0; i < 10000u; i++) {
+            x = x * 1664525u + 1013904223u;
+            c->bend2 = x;
+            midi_expression(t, c);
+            int64_t bend = (int64_t)x - 0x80000000LL;
+            ok &= midi_bend_target[0] == bend * range / (bend < 0 ? 0x80000000LL : 0x7FFFFFFFLL);
+            midi_cc_set(t, P_PAN, x, 0xFFFFFFFFu);
+            ok &= t->p[P_PAN] == d->min + (int32_t)(((uint64_t)x * (d->max - d->min) + 0x7FFFFFFFu) / 0xFFFFFFFFu);
+        }
+        bad += check("MIDI 2 target arithmetic matches exact 64-bit division", ok);
+    }
+    return bad;
+}
 static int controls_test(void)
 {
     int bad = 0; midi_test_reset(); track_t *t = &trk[0];
@@ -986,7 +1042,7 @@ static int pc_test(void)
 }
 int main(void)
 {
-    int bad = controls_test() + sustain_test() + ownership_test() + clock_test(1) + clock_test(2) + clock_arp_and_boundaries() +
+    int bad = midi2_test() + controls_test() + sustain_test() + ownership_test() + clock_test(1) + clock_test(2) + clock_arp_and_boundaries() +
               arp_ext_stop_test() + usb_burst_test() + route_test() + route_block_test() + route_track_test() + follow_test() + cc_map_test() + learn_test() + pc_test();
     printf("%s\n", bad ? "MIDI CONTROL/CLOCK TEST FAILED" : "MIDI control/clock integration tests passed"); return bad != 0;
 }
